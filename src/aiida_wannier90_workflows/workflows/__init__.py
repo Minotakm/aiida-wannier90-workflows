@@ -9,6 +9,7 @@ from .open_grid import Wannier90OpenGridWorkChain
 from .optimize import Wannier90OptimizeWorkChain
 from .projwfcbands import ProjwfcBandsWorkChain
 from .wannier90 import Wannier90WorkChain
+from .wannierjl_ibz import WannierjlIbzWorkChain
 
 __all__ = (
     "Wannier90BaseWorkChain",
@@ -20,4 +21,5 @@ __all__ = (
     "Wannier90BandsWorkChain",
     "Wannier90OptimizeWorkChain",
     "ProjwfcBandsWorkChain",
+    "WannierjlIbzWorkChain",
 )

@@ -1,0 +1,22 @@
+default_inputs:
+    clean_workdir: False
+    wannier90:
+        wannier90:
+            parameters:
+                bands_plot: True
+    wannierjl:
+        metadata:
+            options:
+                resources:
+                    num_machines: 1
+                    num_mpiprocs_per_machine: 1
+                max_wallclock_seconds: 43200  # Twelve hours
+                withmpi: False
+default_protocol: moderate
+protocols:
+    moderate:
+        description: 'Protocol to perform the computation at normal precision at moderate computational cost.'
+    precise:
+        description: 'Protocol to perform the computation at high precision at higher computational cost.'
+    fast:
+        description: 'Protocol to perform the computation at low precision at minimal computational cost for testing purposes.'

@@ -76,9 +76,11 @@ analysis = ["pandas", "tables", "scikit-learn"]
 
 [project.entry-points."aiida.calculations"]
 "wannier90_workflows.split" = "aiida_wannier90_workflows.calculations.split:Wannier90SplitCalculation"
+"wannier90_workflows.wannierjl" = "aiida_wannier90_workflows.calculations.wannierjl:WannierjlCalculation"
 
 [project.entry-points."aiida.parsers"]
 "wannier90_workflows.split" = "aiida_wannier90_workflows.parsers.split:Wannier90SplitParser"
+"wannier90_workflows.wannierjl" = "aiida_wannier90_workflows.parsers.wannierjl:WannierjlParser"
 
 [project.entry-points."aiida.workflows"]
 "wannier90_workflows.base.wannier90" = "aiida_wannier90_workflows.workflows.base.wannier90:Wannier90BaseWorkChain"
@@ -91,6 +93,7 @@ analysis = ["pandas", "tables", "scikit-learn"]
 "wannier90_workflows.optimize" = "aiida_wannier90_workflows.workflows.optimize:Wannier90OptimizeWorkChain"
 "wannier90_workflows.projwfcbands" = "aiida_wannier90_workflows.workflows.projwfcbands:ProjwfcBandsWorkChain"
 "wannier90_workflows.split" = "aiida_wannier90_workflows.workflows.split:Wannier90SplitWorkChain"
+"wannier90_workflows.wannierjl_ibz" = "aiida_wannier90_workflows.workflows.wannierjl_ibz:WannierjlIbzWorkChain"
 
 [project.entry-points."aiida.data"]
 "wannier90_workflows.MagneticStructureData" = "aiida_wannier90_workflows.data.structure:MagneticStructureData"

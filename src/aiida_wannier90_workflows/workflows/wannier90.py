@@ -23,6 +23,7 @@ from aiida_wannier90_workflows.common.types import (
     WannierFrozenType,
     WannierProjectionType,
 )
+from aiida_wannier90_workflows.utils.workflows.pw import get_namelist
 
 from .base.projwfc import ProjwfcBaseWorkChain
 from .base.pw2wannier90 import Pw2wannier90BaseWorkChain
@@ -48,7 +49,8 @@ def validate_inputs(  # pylint: disable=unused-argument,inconsistent-return-stat
         "parameters"
     ].get_dict()
     auto_energy_windows = inputs["wannier90"].get("auto_energy_windows", False)
-    scdm_proj = pw2wannier_parameters["inputpp"].get("scdm_proj", False)
+    inputpp = get_namelist(pw2wannier_parameters, "inputpp")
+    scdm_proj = inputpp.get("scdm_proj", False)
     if auto_energy_windows and scdm_proj:
         return "`auto_energy_windows` is incompatible with SCDM"
 

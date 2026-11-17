@@ -8,6 +8,20 @@ from aiida_quantumespresso.calculations.pw import PwCalculation
 from aiida_quantumespresso.workflows.pw.base import PwBaseWorkChain
 
 
+def get_namelist(parameters: dict, name: str) -> dict:
+    """Return the namelist `name` of the `parameters` of a Quantum ESPRESSO calculation.
+
+    The name is matched case-insensitively: depending on the version of `aiida-quantumespresso` the
+    namelists are stored as given (e.g. `inputpp`) or in upper case (`INPUTPP`).
+
+    :return: the namelist, or an empty dictionary if the parameters do not contain it.
+    """
+    for key, value in parameters.items():
+        if key.lower() == name.lower():
+            return value
+    return {}
+
+
 def get_fermi_energy(output_parameters: orm.Dict) -> ty.Optional[float]:
     """Get Fermi energy from scf output parameters.
 

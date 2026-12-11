@@ -401,6 +401,13 @@ def test_match_reference_calculation():
     assert result["SYSTEM"]["angle1"] == {"Ga": 90.0, "As": 0.0}
     assert "angle2" not in result["SYSTEM"]
 
+    # A reference calculation which converged without magnetization: its starting one is not used
+    result, differences = match_reference_calculation(
+        parameters, reference, magnetic=False
+    )
+    for key in ("starting_magnetization", "angle1", "angle2"):
+        assert key not in result["SYSTEM"]
+
     # Other differences are reported, not changed
     reference["system"]["ecutwfc"] = 80.0
     reference["system"]["smearing"] = "cold"
@@ -418,11 +425,32 @@ def test_match_reference_calculation():
         )
 
 
-@pytest.mark.parametrize("magnetic", (False, True))
-def test_reference_calculation(
-    generate_builder_inputs_ibz, generate_bands_data, fixture_localhost, magnetic
+@pytest.mark.parametrize(
+    ("starting_magnetization", "absolute_magnetization", "magnetic"),
+    (
+        (False, None, False),
+        (
+            True,
+            None,
+            True,
+        ),  # the magnetization of the scf is not known: the inputs decide
+        (True, 2.5, True),
+        (True, 0.0, False),  # converged to a state without magnetization
+    ),
+)
+def test_reference_calculation(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
+    generate_builder_inputs_ibz,
+    generate_bands_data,
+    fixture_localhost,
+    starting_magnetization,
+    absolute_magnetization,
+    magnetic,
 ):
-    """Test that the scf and nscf take the magnetization of the calculation of the reference bands."""
+    """Test that the scf and nscf take the magnetization of the calculation of the reference bands.
+
+    The starting magnetization of that calculation is used only if its scf converged to a magnetic
+    state.
+    """
     from aiida.common import LinkType
 
     inputs = generate_builder_inputs_ibz("GaAs")
@@ -446,7 +474,7 @@ def test_reference_calculation(
     for key in ("smearing", "degauss"):
         if key in protocol_system:
             reference_system[key] = protocol_system[key]
-    if magnetic:
+    if starting_magnetization:
         reference_system["starting_magnetization"] = {"Ga": 0.3, "As": 0.0}
     calculation = orm.CalcJobNode(
         computer=fixture_localhost,
@@ -457,6 +485,26 @@ def test_reference_calculation(
         link_type=LinkType.INPUT_CALC,
         link_label="parameters",
     )
+    if absolute_magnetization is not None:
+        # The band structure calculation started from an scf, which reports the magnetization
+        scf = orm.CalcJobNode(
+            computer=fixture_localhost,
+            process_type="aiida.calculations:quantumespresso.pw",
+        )
+        scf.store()
+        remote_folder = orm.RemoteData(computer=fixture_localhost, remote_path="/tmp")
+        remote_folder.base.links.add_incoming(
+            scf, link_type=LinkType.CREATE, link_label="remote_folder"
+        )
+        remote_folder.store()
+        output_parameters = orm.Dict({"absolute_magnetization": absolute_magnetization})
+        output_parameters.base.links.add_incoming(
+            scf, link_type=LinkType.CREATE, link_label="output_parameters"
+        )
+        output_parameters.store()
+        calculation.base.links.add_incoming(
+            remote_folder, link_type=LinkType.INPUT_CALC, link_label="parent_folder"
+        )
     calculation.store()
     reference_bands = generate_bands_data()
     reference_bands.base.links.add_incoming(
@@ -500,3 +548,39 @@ def test_reference_calculation(
         WannierjlIbzWorkChain.get_builder_from_protocol(
             **inputs, reference_bands=other_bands, **kwargs
         )
+
+
+@pytest.mark.parametrize("structure", ("GaAs", "BaTiO3"))
+def test_semicore_shells(generate_builder_inputs_ibz, structure):
+    """With a band path, the semicore shells excluded by the protocol are selected from their character."""
+    from aiida_wannier90_workflows.workflows.wannierjl_ibz import validate_inputs
+
+    inputs = generate_builder_inputs_ibz(structure)
+    bands_kpoints = orm.KpointsData()
+    bands_kpoints.set_kpoints([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]])
+    bands_kpoints.labels = [(0, "GAMMA"), (1, "X")]
+    builder = WannierjlIbzWorkChain.get_builder_from_protocol(
+        **inputs, bands_kpoints=bands_kpoints, print_summary=False
+    )
+    inputpp = get_namelist(
+        builder.pw2wannier90["pw2wannier90"]["parameters"].get_dict(), "inputpp"
+    )
+    excluded = inputpp["atom_proj_exclude"]
+    shells = builder.semicore_shells.get_dict()
+    projectors = sorted(p for shell in shells["shells"] for p in shell["projectors"])
+    assert projectors == sorted(excluded)
+    assert shells["num_projectors"] >= len(projectors)
+    # pylint: disable=protected-access
+    assert validate_inputs(builder._inputs(prune=True)) is None
+
+    # Without a band path seekpath may change the structure: the lowest bands are excluded
+    builder = WannierjlIbzWorkChain.get_builder_from_protocol(
+        **inputs, print_summary=False
+    )
+    assert "semicore_shells" not in builder
+
+    # Or on request
+    builder = WannierjlIbzWorkChain.get_builder_from_protocol(
+        **inputs, bands_kpoints=bands_kpoints, select_semicore=False, print_summary=False
+    )
+    assert "semicore_shells" not in builder

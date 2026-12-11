@@ -46,12 +46,19 @@ class WannierjlCalculation(CalcJob):
     The win file is written from the same inputs as the `Wannier90Calculation`, with the seedname
     `aiida`, so that the two calculations can share their inputs. The other input files are symlinked
     from the `remote_input_folder`.
+
+    A localization can start from the gauge of a previous one, e.g. one which stopped at its iteration
+    limit, or which was interrupted by the time limit of its job and saved its gauge on the way
+    (`wannier localize --checkpoint-interval`): the `initial_gauge` file is symlinked as
+    `initial_gauge.mat`, to pass to `wannier localize --initial-gauge`.
     """
 
     _SEEDNAME = "aiida"
     # Default `out_prefix` of the `localize`, `tb` and `band-structure` subcommands
     _DEFAULT_OUT_PREFIX = "wjl"
     _TB2H5_SCRIPT = "tb2h5.jl"
+    # Name, in the working directory, of the gauge file of the `initial_gauge` input
+    _INITIAL_GAUGE = "initial_gauge.mat"
 
     # Files of the `remote_input_folder` to symlink, if present: those of a pw2wannier90 run on the
     # full mesh, or on the irreducible Brillouin zone (with `irr_bz`).
@@ -66,9 +73,19 @@ class WannierjlCalculation(CalcJob):
         ".ispn",
         ".isym",
         ".orb",
+        # overlaps of the atomic projectors (pw2wannier90 `atom_proj_write_ovl`): with them the amn is
+        # raw, and Wannier.jl orthonormalizes the projections it selects
+        ".aovl",
+        ".iaovl",
     )
     # Small text files which are always retrieved, if present
-    _RETRIEVE_PATTERNS = ("*_band.dat", "*_band.kpt", "*_band.labelinfo.dat")
+    _RETRIEVE_PATTERNS = (
+        "*_band.dat",
+        "*_band.kpt",
+        "*_band.labelinfo.dat",
+        # the scores of the shells of the atomic projectors (`projector-shells` subcommand)
+        "*_shells.toml",
+    )
     _SETTINGS_KEYS = ("additional_retrieve_list",)
 
     @classmethod
@@ -142,6 +159,31 @@ class WannierjlCalculation(CalcJob):
             ),
         )
         spec.input_namespace(
+            "initial_gauge",
+            required=False,
+            populate_defaults=False,
+            help=(
+                "A gauge file of a previous `WannierjlCalculation` to start the localization from: it is "
+                "symlinked in the working directory as `initial_gauge.mat`, for the `--initial-gauge` "
+                "option of the `localize` subcommand."
+            ),
+        )
+        spec.input(
+            "initial_gauge.folder",
+            valid_type=orm.RemoteData,
+            required=False,
+            help="The remote folder of the previous calculation.",
+        )
+        spec.input(
+            "initial_gauge.filename",
+            valid_type=orm.Str,
+            required=False,
+            help=(
+                "The name of the gauge file in the `folder`, e.g. `wjl_u_ibz.mat`, or "
+                "`wjl_checkpoint_u_ibz.mat` for the gauge saved by an interrupted localization."
+            ),
+        )
+        spec.input_namespace(
             "tb2h5",
             required=False,
             populate_defaults=False,
@@ -185,13 +227,25 @@ class WannierjlCalculation(CalcJob):
             "interpolated_bands",
             valid_type=orm.BandsData,
             required=False,
-            help="The interpolated band structure, if the `band-structure` subcommand was run.",
+            help=(
+                "The interpolated band structure, if the `band-structure` subcommand, or `tb` with "
+                "`--win-file`, was run."
+            ),
         )
         spec.output(
             "nnkp_file",
             valid_type=orm.SinglefileData,
             required=False,
             help="The `.nnkp` file, if the `nnkp` subcommand was run.",
+        )
+        spec.output(
+            "projector_shells",
+            valid_type=orm.Dict,
+            required=False,
+            help=(
+                "The shells of the atomic projectors with their scores on the bands, if the "
+                "`projector-shells` subcommand was run: the content of `wjl_shells.toml`."
+            ),
         )
         spec.default_output_node = "output_parameters"
 
@@ -227,6 +281,14 @@ class WannierjlCalculation(CalcJob):
             "ERROR_LOCALIZATION_NOT_CONVERGED",
             message="The localization stopped before reaching convergence: {reason}.",
         )
+        spec.exit_code(
+            410,
+            "ERROR_LOCALIZATION_INTERRUPTED",
+            message=(
+                "The localization was interrupted before its end, e.g. by the time limit of the job: "
+                "{checkpoint}."
+            ),
+        )
 
     @classmethod
     def validate_inputs(  # pylint: disable=inconsistent-return-statements
@@ -248,6 +310,14 @@ class WannierjlCalculation(CalcJob):
             if None not in (computer, computer_tb2h5):
                 if computer.uuid != computer_tb2h5.uuid:
                     return "`tb2h5.code` must be on the same computer as `code`."
+
+        initial_gauge = inputs.get("initial_gauge", {})
+        if ("folder" in initial_gauge) != ("filename" in initial_gauge):
+            return "`initial_gauge.folder` and `initial_gauge.filename` must be specified together."
+        if "filename" in initial_gauge:
+            filename = initial_gauge["filename"].value
+            if not filename or pathlib.PurePosixPath(filename).name != filename:
+                return f"`initial_gauge.filename` must be the name of a file of the folder, got `{filename}`."
 
         if "settings" in inputs:
             for key in inputs["settings"].get_dict():
@@ -318,6 +388,14 @@ class WannierjlCalculation(CalcJob):
             for suffix in self._INPUT_FILE_SUFFIXES:
                 source = f"{remote.get_remote_path()}/*{suffix}"
                 calcinfo.remote_symlink_list.append((remote.computer.uuid, source, "."))
+
+        initial_gauge = self.inputs.get("initial_gauge", {})
+        if "folder" in initial_gauge:
+            remote = initial_gauge["folder"]
+            source = f"{remote.get_remote_path()}/{initial_gauge['filename'].value}"
+            calcinfo.remote_symlink_list.append(
+                (remote.computer.uuid, source, self._INITIAL_GAUGE)
+            )
 
         commands = self.inputs.commands.get_list()
         calcinfo.codes_info = [

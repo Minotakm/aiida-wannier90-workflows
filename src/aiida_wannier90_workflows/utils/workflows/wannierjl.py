@@ -11,10 +11,13 @@ from .pw import get_namelist
 
 __all__ = (
     "get_spin_type",
+    "get_absolute_magnetization",
+    "is_magnetic",
     "match_reference_calculation",
     "update_energy_windows",
     "get_remote_on_computer",
     "get_remote_from_stash",
+    "get_distance_reference_energy",
     "get_bands_distance",
     "get_computers",
 )
@@ -27,6 +30,9 @@ _MAGNETIZATION_KEYS = (
     "angle2",
     "tot_magnetization",
 )
+# A calculation which converges to an absolute magnetization (Bohr magnetons per cell) below this is
+# not magnetic
+_MAGNETIZATION_THRESHOLD = 0.01
 # The `SYSTEM` keys which must agree for two calculations to describe the same electronic structure
 _COMPARED_KEYS = ("ecutwfc", "ecutrho", "occupations", "smearing", "degauss")
 
@@ -50,8 +56,42 @@ def is_same_value(value, reference) -> bool:
     return value == reference
 
 
+def get_absolute_magnetization(calculation: orm.CalcJobNode) -> ty.Optional[float]:
+    """Return the absolute magnetization (Bohr magnetons per cell) of a pw.x calculation, if known.
+
+    A bands or nscf calculation does not compute it: its magnetization is the one of the scf which it
+    started from, i.e. of the creator of its parent folder. None is returned if no calculation of
+    this chain reports it, as for a calculation without starting magnetization.
+    """
+    while isinstance(calculation, orm.CalcJobNode):
+        if "output_parameters" in calculation.outputs:
+            output_parameters = calculation.outputs.output_parameters.get_dict()
+            if output_parameters.get("absolute_magnetization", None) is not None:
+                return output_parameters["absolute_magnetization"]
+
+        if "parent_folder" not in calculation.inputs:
+            break
+        calculation = calculation.inputs.parent_folder.creator
+
+    return None
+
+
+def is_magnetic(calculation: orm.CalcJobNode) -> bool:
+    """Return whether a pw.x calculation is magnetic.
+
+    A starting magnetization does not make it magnetic: it is not if it converged to a state without
+    magnetization. If the magnetization it converged to is not known, its inputs decide.
+    """
+    magnetization = get_absolute_magnetization(calculation)
+    if magnetization is not None:
+        return magnetization > _MAGNETIZATION_THRESHOLD
+
+    system = get_namelist(calculation.inputs.parameters.get_dict(), "SYSTEM")
+    return any(key in system for key in _MAGNETIZATION_KEYS)
+
+
 def match_reference_calculation(
-    parameters: dict, reference_parameters: dict
+    parameters: dict, reference_parameters: dict, magnetic: bool = True
 ) -> ty.Tuple[dict, ty.List[str]]:
     """Return the pw.x `parameters` with the magnetization of a reference calculation.
 
@@ -60,10 +100,12 @@ def match_reference_calculation(
     structure, with the same symmetries: a starting magnetization which the reference calculation
     does not have makes pw.x drop time reversal.
     Hence the magnetization keys of the `SYSTEM` namelist are replaced with those of the reference
-    calculation, or removed if it has none.
+    calculation, or removed if it has none or is not `magnetic`.
 
     :param parameters: the parameters of the scf or nscf calculation.
     :param reference_parameters: the parameters of the reference calculation.
+    :param magnetic: whether the reference calculation converged to a magnetic state. If not, its
+        starting magnetization is not used.
     :return: the new parameters, and the other differences found (cutoffs, occupations), which are
         not changed, as `key: value, reference value` strings.
     :raises ValueError: if the two calculations do not have the same type of spin.
@@ -82,7 +124,7 @@ def match_reference_calculation(
 
     for key in _MAGNETIZATION_KEYS:
         system.pop(key, None)
-        if key in reference:
+        if magnetic and key in reference:
             system[key] = deepcopy(reference[key])
 
     differences = []
@@ -147,8 +189,13 @@ def update_energy_windows(
 
     if "dis_froz_max" in parameters and energies is not None:
         if parameters.get("exclude_bands", None):
-            # The indices of `exclude_bands` are 1-based
-            excluded = [index - 1 for index in parameters["exclude_bands"]]
+            # The indices of `exclude_bands` are 1-based. The highest bands of the nscf may be
+            # excluded too (`exclude_highest_bands`): the bands of the scf do not have them.
+            excluded = [
+                index - 1
+                for index in parameters["exclude_bands"]
+                if index <= energies.shape[1]
+            ]
             energies = remove_exclude_bands(bands=energies, exclude_bands=excluded)
         max_energy = get_max_frozen_energy(energies, parameters["num_wann"])
         parameters["dis_froz_max"] = min(parameters["dis_froz_max"], max_energy)
@@ -181,13 +228,52 @@ def get_remote_from_stash(stash: orm.RemoteStashFolderData) -> orm.RemoteData:
     return orm.RemoteData(remote_path=stash.target_basepath, computer=stash.computer)
 
 
+def get_distance_reference_energy(energies, fermi_energy: float) -> ty.Tuple[float, bool]:
+    """Return the energy from which the bands distance is measured, and whether the bands have a gap.
+
+    It is the Fermi energy for a metal, and the bottom of the conduction bands for bands with a gap,
+    as in Jiang et al., npj Comput. Mater. 11, 353 (2025): any energy of the gap is a valid Fermi
+    energy, so with the Fermi energy the distance would cover a part of the conduction bands which
+    depends on where in the gap the calculation happened to put it.
+
+    The bands have a gap if no band crosses the Fermi energy, i.e. each band is, at all the k-points,
+    either below or above it.
+
+    :param energies: the band energies, of shape (number of k-points, number of bands), or with a
+        first axis for the two spins of a collinear calculation. Sorted at each k-point.
+    :param fermi_energy: the Fermi energy, in the units of `energies`.
+    """
+    import numpy as np
+
+    energies = np.asarray(energies, dtype=float)
+    if energies.ndim == 2:
+        energies = energies[np.newaxis]
+
+    conduction = []
+    for spin_energies in energies:
+        highest = spin_energies.max(axis=0)
+        lowest = spin_energies.min(axis=0)
+        if np.any((lowest <= fermi_energy) & (highest > fermi_energy)):
+            # a band crosses the Fermi energy
+            return float(fermi_energy), False
+        conduction.extend(lowest[lowest > fermi_energy])
+
+    if not conduction:
+        # no band above the Fermi energy: nothing to measure the distance of
+        return float(fermi_energy), False
+    return float(min(conduction)), True
+
+
 @calcfunction
 def get_bands_distance(
     reference_bands: orm.BandsData, bands: orm.BandsData, parameters: orm.Dict
 ) -> orm.Float:
-    """Return the average distance (eV) between two band structures, for the states up to Fermi energy + 2 eV.
+    """Return the average distance (eV) between two band structures, for the states up to 2 eV above a reference.
 
-    This is the same measure as the `bands_distance` of the `Wannier90OptimizeWorkChain`.
+    The reference is the Fermi energy for a metal, and the bottom of the conduction bands of the
+    `reference_bands` when these have a gap, see `get_distance_reference_energy`. For a metal this
+    is the `bands_distance` of the `Wannier90OptimizeWorkChain`, which measures from the Fermi
+    energy also with a gap.
 
     :param reference_bands: the DFT bands.
     :param bands: the Wannier-interpolated bands, on the same k-points.
@@ -195,10 +281,14 @@ def get_bands_distance(
     """
     from aiida_wannier90_workflows.utils.bands.distance import bands_distance
 
-    fermi_energy = parameters["fermi_energy"]
+    reference_energy, _ = get_distance_reference_energy(
+        reference_bands.get_bands(), parameters["fermi_energy"]
+    )
     exclude_bands = parameters.get_dict().get("exclude_bands", None)
-    distances = bands_distance(reference_bands, bands, fermi_energy, exclude_bands)
-    # Row `i` is for the states up to Fermi energy + i eV, column 1 is the average distance
+    distances = bands_distance(
+        reference_bands, bands, reference_energy, exclude_bands
+    )
+    # Row `i` is for the states up to the reference + i eV, column 1 is the average distance
     return orm.Float(distances[2, 1])
 
 
@@ -224,6 +314,8 @@ def get_computers(inputs) -> ty.Dict[str, str]:
         )
     nodes["pw2wannier90"] = pw2wannier90["code"]
     nodes["wannierjl"] = inputs["wannierjl"]["code"]
+    if "code" in inputs.get("stash", {}):
+        nodes["stash"] = inputs["stash"]["code"]
 
     computers = {}
     for step, node in nodes.items():

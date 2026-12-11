@@ -8,6 +8,7 @@ from aiida import orm
 from aiida.common import LinkType
 
 from aiida_wannier90_workflows.parsers.wannierjl import (
+    get_band_subcommand,
     get_error_message,
     parse_localize,
     parse_spreads,
@@ -22,6 +23,13 @@ LOCALIZE_COMMANDS = [
     ["spread", "aiida", "wjl_u_ibz.mat", "--symmetric"],
     ["tb", "aiida", "wjl_u_ibz.mat", "--symmetric"],
     ["band-structure", "wjl", "--win-file", "aiida.win"],
+]
+
+# The `h5` format: `tb` writes the HDF5 model and interpolates the bands
+LOCALIZE_COMMANDS_H5 = [
+    ["localize", "aiida", "--symmetric", "--max-iter", "4000"],
+    ["spread", "aiida", "wjl_u_ibz.mat", "--symmetric"],
+    ["tb", "aiida", "wjl_u_ibz.mat", "--symmetric", "--format", "h5", "--win-file", "aiida.win"],
 ]
 
 
@@ -146,9 +154,16 @@ def test_get_error_message(content, expected):
     assert get_error_message(content) == expected
 
 
-def test_localize(generate_wannierjl_node, generate_parser):
-    """Test parsing a successful localization."""
-    node = generate_wannierjl_node(LOCALIZE_COMMANDS)
+@pytest.mark.parametrize(
+    "commands, subcommands",
+    (
+        (LOCALIZE_COMMANDS, ["localize", "spread", "tb", "band-structure"]),
+        (LOCALIZE_COMMANDS_H5, ["localize", "spread", "tb"]),
+    ),
+)
+def test_localize(generate_wannierjl_node, generate_parser, commands, subcommands):
+    """Test parsing a successful localization, with the bands of `band-structure` or of `tb`."""
+    node = generate_wannierjl_node(commands)
     parser = generate_parser(ENTRY_POINT)
     results, calcfunction = parser.parse_from_node(node, store_provenance=False)
 
@@ -156,7 +171,7 @@ def test_localize(generate_wannierjl_node, generate_parser):
     assert calcfunction.is_finished_ok, calcfunction.exit_message
 
     parameters = results["output_parameters"].get_dict()
-    assert parameters["commands"] == ["localize", "spread", "tb", "band-structure"]
+    assert parameters["commands"] == subcommands
     assert parameters["number_wfs"] == 70
     assert parameters["Omega_total"] == pytest.approx(80.31690116)
     assert parameters["Omega_I"] == pytest.approx(55.04551699)
@@ -170,6 +185,21 @@ def test_localize(generate_wannierjl_node, generate_parser):
     assert bands.get_bands().shape == (262, 4)
     assert bands.get_bands()[0, 0] == pytest.approx(1.03239783)
     assert bands.labels[:3] == [(0, "GAMMA"), (37, "M"), (58, "K")]
+
+
+@pytest.mark.parametrize(
+    "commands, expected",
+    (
+        (LOCALIZE_COMMANDS, "band-structure"),
+        (LOCALIZE_COMMANDS_H5, "tb"),
+        ([["tb", "aiida", "wjl_u_ibz.mat", "--win-file=aiida.win"]], "tb"),
+        ([["tb", "aiida", "wjl_u_ibz.mat", "--symmetric"]], None),
+        ([["nnkp", "aiida"]], None),
+    ),
+)
+def test_get_band_subcommand(commands, expected):
+    """Test `get_band_subcommand`."""
+    assert get_band_subcommand(commands) == expected
 
 
 def test_nnkp(generate_wannierjl_node, generate_parser, tmp_path):
@@ -276,3 +306,169 @@ def test_not_converged(generate_wannierjl_node, generate_parser, filepath_locali
     assert "iteration_limit" in calcfunction.exit_message
     assert results["output_parameters"]["converged"] is False
     assert "interpolated_bands" in results
+
+
+def _interrupted_stdout(filepath_localize, checkpoints=()):
+    """Return the stdout of the localization fixture cut during the iterations, with `checkpoints`."""
+    lines = (
+        (filepath_localize / "localize.out").read_text(encoding="utf-8").splitlines()
+    )
+    end = next(i for i, line in enumerate(lines) if line.startswith("Stopped after"))
+    lines = lines[: end - 20]
+    for iteration, objective in checkpoints:
+        lines.append(
+            f"Checkpoint: gauge of iteration {iteration}, objective {objective:.8f}, "
+            "written to wjl_checkpoint_u_ibz.mat"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def test_parse_localize_interrupted(filepath_localize):
+    """Test `parse_localize` on the stdout of a localization interrupted during the iterations."""
+    stdout = _interrupted_stdout(filepath_localize, ((480, 91.5), (950, 81.25)))
+    result = parse_localize(stdout.splitlines())
+
+    assert result["interrupted"] is True
+    # the last saved gauge
+    assert result["checkpoint_file"] == "wjl_checkpoint_u_ibz.mat"
+    assert result["checkpoint_iteration"] == 950
+    assert result["checkpoint_objective"] == pytest.approx(81.25)
+    # the only table of spreads is that of the initial gauge
+    assert result["Omega_total_input_gauge"] == pytest.approx(112.66451693)
+    assert result["Omega_total_initial"] == pytest.approx(238.55783776)
+    for key in ("Omega_total", "wannier_functions_output", "converged"):
+        assert key not in result
+
+    # without a saved gauge
+    result = parse_localize(_interrupted_stdout(filepath_localize).splitlines())
+    assert result["interrupted"] is True
+    assert "checkpoint_file" not in result
+    # nothing written yet
+    assert parse_localize([]) == {"interrupted": True}
+
+
+def test_parse_localize_checkpoints(filepath_localize):
+    """Test that the checkpoints of a localization which reached its end are not reported."""
+    stdout = (filepath_localize / "localize.out").read_text(encoding="utf-8")
+    stdout = stdout.replace(
+        "Stopped after",
+        "Checkpoint: gauge of iteration 950, objective 81.25000000, written to "
+        "wjl_checkpoint_u_ibz.mat\nStopped after",
+    )
+    result = parse_localize(stdout.splitlines())
+
+    assert "interrupted" not in result
+    assert "checkpoint_file" not in result
+    assert result["number_of_iterations"] == 1294
+    assert result["Omega_total"] == pytest.approx(80.31690116)
+
+
+@pytest.mark.parametrize("with_checkpoint", (True, False))
+def test_interrupted(
+    generate_wannierjl_node, generate_parser, filepath_localize, with_checkpoint
+):
+    """Test a localization interrupted by the time limit of the job: the next commands did not run."""
+    checkpoints = ((950, 81.25),) if with_checkpoint else ()
+    node = generate_wannierjl_node(
+        LOCALIZE_COMMANDS,
+        files=["localize.err"],
+        overrides={"localize.out": _interrupted_stdout(filepath_localize, checkpoints)},
+    )
+    parser = generate_parser(ENTRY_POINT)
+    results, calcfunction = parser.parse_from_node(node, store_provenance=False)
+
+    assert calcfunction.is_failed
+    assert (
+        calcfunction.exit_status
+        == node.process_class.exit_codes.ERROR_LOCALIZATION_INTERRUPTED.status
+    )
+    parameters = results["output_parameters"].get_dict()
+    assert parameters["interrupted"] is True
+    if with_checkpoint:
+        assert parameters["checkpoint_file"] == "wjl_checkpoint_u_ibz.mat"
+        assert "iteration 950" in calcfunction.exit_message
+    else:
+        assert "checkpoint_file" not in parameters
+        assert "saved no gauge" in calcfunction.exit_message
+
+
+SHELLS_TOML = """\
+amn_file = "aiida.iamn"
+energy_max = 7.19
+n_bands = 284
+n_kpoints = 16
+n_projectors = 6
+n_states = 1234
+orthonormalized = true
+
+[[shells]]
+band = 12
+energy = 1.25
+kpoint = 3
+l = 0
+n = 1
+projectors = [1, 2]
+score = 0.91
+species = "As"
+
+[[shells]]
+band = 40
+energy = 6.5
+kpoint = 1
+l = 1
+n = 1
+projectors = [3, 4, 5, 6]
+score = 0.094
+species = "As"
+"""
+
+
+def test_projector_shells(generate_wannierjl_node, generate_parser):
+    """Test parsing the `projector-shells` subcommand: the table of `wjl_shells.toml`."""
+    node = generate_wannierjl_node(
+        [["projector-shells", "aiida", "--symmetric"]],
+        files=[],
+        overrides={
+            "projector-shells.out": "",
+            "projector-shells.err": "",
+            "wjl_shells.toml": SHELLS_TOML,
+        },
+    )
+    parser = generate_parser(ENTRY_POINT)
+    results, calcfunction = parser.parse_from_node(node, store_provenance=False)
+
+    assert calcfunction.is_finished_ok, calcfunction.exit_message
+    table = results["projector_shells"].get_dict()
+    assert table["n_projectors"] == 6 and table["energy_max"] == 7.19
+    assert table["orthonormalized"] is True
+    assert [shell["projectors"] for shell in table["shells"]] == [[1, 2], [3, 4, 5, 6]]
+    assert [shell["score"] for shell in table["shells"]] == [0.91, 0.094]
+    assert results["output_parameters"]["commands"] == ["projector-shells"]
+
+
+@pytest.mark.parametrize(
+    "content, exit_code",
+    (
+        (None, "ERROR_OUTPUT_FILE_MISSING"),
+        ("n_projectors = [", "ERROR_OUTPUT_PARSING"),
+        ("n_projectors = 6\n", "ERROR_OUTPUT_PARSING"),
+    ),
+)
+def test_projector_shells_failed(
+    generate_wannierjl_node, generate_parser, content, exit_code
+):
+    """Test that a missing or incomplete table of the shells is reported."""
+    overrides = {"projector-shells.out": "", "projector-shells.err": ""}
+    if content is not None:
+        overrides["wjl_shells.toml"] = content
+    node = generate_wannierjl_node(
+        [["projector-shells", "aiida"]], files=[], overrides=overrides
+    )
+    parser = generate_parser(ENTRY_POINT)
+    _, calcfunction = parser.parse_from_node(node, store_provenance=False)
+
+    assert calcfunction.is_failed
+    assert (
+        calcfunction.exit_status
+        == getattr(node.process_class.exit_codes, exit_code).status
+    )

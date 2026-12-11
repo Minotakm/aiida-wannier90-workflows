@@ -66,6 +66,7 @@ def test_nnkp(fixture_sandbox, generate_calc_job, generate_inputs_wannierjl):
         "*_band.dat",
         "*_band.kpt",
         "*_band.labelinfo.dat",
+        "*_shells.toml",
     ]
 
     # The win file is that of a `Wannier90Calculation` with the same inputs
@@ -180,6 +181,45 @@ def test_validate_inputs(
     inputs = generate_inputs_wannierjl()
     inputs["commands"] = orm.List([])
     with pytest.raises(ValueError, match=r"at least one command"):
+        generate_calc_job(fixture_sandbox, ENTRY_POINT, inputs)
+
+    inputs = generate_inputs_wannierjl()
+    inputs["initial_gauge"] = {"filename": orm.Str("wjl_u_ibz.mat")}
+    with pytest.raises(ValueError, match=r"must be specified together"):
+        generate_calc_job(fixture_sandbox, ENTRY_POINT, inputs)
+
+
+def test_initial_gauge(
+    fixture_sandbox,
+    fixture_localhost,
+    generate_calc_job,
+    generate_inputs_wannierjl,
+    generate_remote_data,
+):
+    """Test a localization which starts from the gauge of a previous calculation."""
+    commands = [
+        ["localize", "aiida", "--symmetric", "--initial-gauge", "initial_gauge.mat"]
+    ]
+    inputs = generate_inputs_wannierjl(commands)
+    inputs["remote_input_folder"] = generate_remote_data(
+        fixture_localhost, "/path/on/remote"
+    )
+    inputs["initial_gauge"] = {
+        "folder": generate_remote_data(fixture_localhost, "/path/of/previous"),
+        "filename": orm.Str("wjl_checkpoint_u_ibz.mat"),
+    }
+    calc_info = generate_calc_job(fixture_sandbox, ENTRY_POINT, inputs)
+
+    assert calc_info.codes_info[0].cmdline_params == commands[0]
+    assert (
+        fixture_localhost.uuid,
+        "/path/of/previous/wjl_checkpoint_u_ibz.mat",
+        "initial_gauge.mat",
+    ) in calc_info.remote_symlink_list
+
+    # the file must be in the folder itself
+    inputs["initial_gauge"]["filename"] = orm.Str("../wjl_u_ibz.mat")
+    with pytest.raises(ValueError, match=r"must be the name of a file"):
         generate_calc_job(fixture_sandbox, ENTRY_POINT, inputs)
 
 

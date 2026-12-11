@@ -35,7 +35,8 @@ dependencies = [
     "aiida-quantumespresso>=4.12",
     "aiida-wannier90>=2.2",
     "click>=8.0",
-    "colorama"
+    "colorama",
+    "tomli; python_version < '3.11'"
 ]
 
 [project.urls]
@@ -75,12 +76,16 @@ analysis = ["pandas", "tables", "scikit-learn"]
 "aiida-wannier90-workflows" = "aiida_wannier90_workflows.cli:cmd_root"
 
 [project.entry-points."aiida.calculations"]
+"wannier90_workflows.pw2wannier90_amn" = "aiida_wannier90_workflows.calculations.pw2wannier90_amn:Pw2wannier90AmnCalculation"
 "wannier90_workflows.split" = "aiida_wannier90_workflows.calculations.split:Wannier90SplitCalculation"
 "wannier90_workflows.wannierjl" = "aiida_wannier90_workflows.calculations.wannierjl:WannierjlCalculation"
+"wannier90_workflows.wannierjl_stash" = "aiida_wannier90_workflows.calculations.wannierjl_stash:WannierjlStashCalculation"
 
 [project.entry-points."aiida.parsers"]
+"wannier90_workflows.pw2wannier90_amn" = "aiida_wannier90_workflows.parsers.pw2wannier90_amn:Pw2wannier90AmnParser"
 "wannier90_workflows.split" = "aiida_wannier90_workflows.parsers.split:Wannier90SplitParser"
 "wannier90_workflows.wannierjl" = "aiida_wannier90_workflows.parsers.wannierjl:WannierjlParser"
+"wannier90_workflows.wannierjl_stash" = "aiida_wannier90_workflows.parsers.wannierjl_stash:WannierjlStashParser"
 
 [project.entry-points."aiida.workflows"]
 "wannier90_workflows.base.wannier90" = "aiida_wannier90_workflows.workflows.base.wannier90:Wannier90BaseWorkChain"
@@ -94,6 +99,7 @@ analysis = ["pandas", "tables", "scikit-learn"]
 "wannier90_workflows.projwfcbands" = "aiida_wannier90_workflows.workflows.projwfcbands:ProjwfcBandsWorkChain"
 "wannier90_workflows.split" = "aiida_wannier90_workflows.workflows.split:Wannier90SplitWorkChain"
 "wannier90_workflows.wannierjl_ibz" = "aiida_wannier90_workflows.workflows.wannierjl_ibz:WannierjlIbzWorkChain"
+"wannier90_workflows.wannierjl_ibz_projectors" = "aiida_wannier90_workflows.workflows.wannierjl_ibz_projectors:WannierjlIbzProjectorsWorkChain"
 
 [project.entry-points."aiida.data"]
 "wannier90_workflows.MagneticStructureData" = "aiida_wannier90_workflows.data.structure:MagneticStructureData"

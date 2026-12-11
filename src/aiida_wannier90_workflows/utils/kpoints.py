@@ -44,22 +44,64 @@ def create_kpoints_from_distance(
     structure: orm.StructureData,
     distance: ty.Union[float, orm.Float],
     force_parity: ty.Union[bool, orm.Bool] = False,
+    minimum: int = 3,
 ) -> orm.KpointsData:
     """Create ``KpointsData`` from a given distance.
 
     Different from ``aiida_quantumespresso.calculations.functions.create_kpoints_from_distance``,
-    this is not a ``calcfunction``, so the AiiDA database is unchanged.
+    this is not a ``calcfunction``, so the AiiDA database is unchanged. The mesh is the same, but
+    for the two rules below.
 
-    :param structure: [description]
-    :param distance: [description]
+    If the three vectors of the cell have the same length the mesh is made uniform, with the largest
+    of the three numbers of k-points. The reciprocal vectors of such a cell can still differ in length,
+    e.g. for the primitive cell of a body-centred tetragonal lattice, which gives a mesh like 10x10x11
+    that the symmetry operations do not map onto itself.
+
+    Each periodic direction has at least ``minimum`` k-points (the next even number with
+    ``force_parity``): a long cell vector gives a mesh like 9x9x2, and with two k-points in a direction
+    the neighbours at +b and -b are the same k-point, on which the localization of the Wannier
+    functions fails.
+
+    :param structure: the structure to which the mesh applies.
+    :param distance: the maximum distance between k-points in reciprocal space, in 1/Angstrom.
     :param force_parity: whether the generated mesh is even or odd.
-    :return: [description]
+    :param minimum: the lowest number of k-points in a periodic direction.
+    :return: the k-point mesh.
     """
+    epsilon = 1e-5
+
     kpoints = orm.KpointsData()
     kpoints.set_cell_from_structure(structure)
     if isinstance(distance, orm.Float):
         distance = distance.value
+    if isinstance(force_parity, orm.Bool):
+        force_parity = force_parity.value
     kpoints.set_kpoints_mesh_from_density(distance, force_parity=force_parity)
+
+    lengths_vector = [np.linalg.norm(vector) for vector in structure.cell]
+    lengths_kpoint = kpoints.get_kpoints_mesh()[0]
+
+    is_symmetric_cell = all(
+        abs(length - lengths_vector[0]) < epsilon for length in lengths_vector
+    )
+    is_symmetric_mesh = all(length == lengths_kpoint[0] for length in lengths_kpoint)
+
+    if is_symmetric_cell and not is_symmetric_mesh:
+        nkpoints = max(lengths_kpoint)
+        # A non-periodic direction keeps its single k-point
+        kpoints.set_kpoints_mesh([nkpoints if pbc else 1 for pbc in structure.pbc])
+
+    if force_parity:
+        minimum += minimum % 2
+    mesh = kpoints.get_kpoints_mesh()[0]
+    if any(pbc and number < minimum for number, pbc in zip(mesh, structure.pbc)):
+        # A non-periodic direction keeps its single k-point
+        kpoints.set_kpoints_mesh(
+            [
+                max(number, minimum) if pbc else number
+                for number, pbc in zip(mesh, structure.pbc)
+            ]
+        )
 
     return kpoints
 

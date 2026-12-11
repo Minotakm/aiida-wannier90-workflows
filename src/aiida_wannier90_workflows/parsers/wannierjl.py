@@ -41,6 +41,10 @@ _REGEX_INPUT_GAUGE = re.compile(rf"^Input gauge:\s*{_OMEGA}\s*=\s*{_NUMBER}")
 _REGEX_STOPPED = re.compile(
     rf"^Stopped after\s+(\d+)\s+iterations:\s*(\w+),\s*\|g\|\s*=\s*{_NUMBER}"
 )
+# `Checkpoint: gauge of iteration 35, objective 81.81969046, written to wjl_checkpoint_u_ibz.mat`
+_REGEX_CHECKPOINT = re.compile(
+    rf"^Checkpoint: gauge of iteration\s+(\d+),\s*objective\s+{_NUMBER},\s*written to\s+(\S+)"
+)
 # The termination reasons of the Wannier.jl solver which mean that the minimum was found
 _CONVERGED_REASONS = ("spread_tolerance", "gradient_tolerance")
 
@@ -95,13 +99,21 @@ def parse_spreads(lines: ty.Iterable[str]) -> ty.List[dict]:
 def parse_localize(lines: ty.Iterable[str]) -> dict:
     """Parse the stdout of the `localize` subcommand.
 
+    The solver reports how it stopped at its end (`Stopped after ...`). Without this line the
+    localization was interrupted, e.g. by the time limit of the job: the only table of spreads is then
+    that of the initial gauge, and the last gauge which the localization saved on the way, if any
+    (`--checkpoint-interval`), is still in the working directory.
+
     :param lines: the lines of the stdout.
     :return: a dictionary with the spreads of the final gauge (see `parse_spreads`) and, when present
         in the stdout, `Omega_total_input_gauge`, `Omega_*_initial`, `number_of_iterations`,
-        `termination_reason`, `gradient_norm` and `converged`.
+        `termination_reason`, `gradient_norm` and `converged`. For an interrupted localization, it has
+        no spreads of a final gauge, `interrupted` is True, and `checkpoint_file`,
+        `checkpoint_iteration` and `checkpoint_objective` describe the last saved gauge, if any.
     """
     lines = list(lines)
     result = {}
+    checkpoint = {}
 
     for line in lines:
         match = _REGEX_INPUT_GAUGE.match(line)
@@ -116,13 +128,29 @@ def parse_localize(lines: ty.Iterable[str]) -> dict:
             result["termination_reason"] = reason
             result["gradient_norm"] = float(gradient_norm)
             result["converged"] = reason in _CONVERGED_REASONS
+            continue
 
+        match = _REGEX_CHECKPOINT.match(line)
+        if match:
+            iteration, objective, filename = match.groups()
+            checkpoint = {
+                "checkpoint_file": filename,
+                "checkpoint_iteration": int(iteration),
+                "checkpoint_objective": float(objective),
+            }
+
+    interrupted = "number_of_iterations" not in result
     tables = parse_spreads(lines)
-    if len(tables) > 1:
+    if tables and (len(tables) > 1 or interrupted):
         for key, value in tables[0].items():
             if key.startswith("Omega_"):
                 result[f"{key}_initial"] = value
-    if tables:
+
+    if interrupted:
+        # The localization removes its checkpoint when it ends: it only exists after an interruption
+        result["interrupted"] = True
+        result.update(checkpoint)
+    elif tables:
         result.update(tables[-1])
 
     return result
@@ -142,6 +170,23 @@ def get_error_message(content: str) -> ty.Optional[str]:
     return None
 
 
+def get_band_subcommand(commands: ty.List[ty.List[str]]) -> ty.Optional[str]:
+    """Return the subcommand which writes the band structure files, if any.
+
+    That is `band-structure`, or `tb` with a `--win-file`, which interpolates the bands of the model it
+    builds, without writing and reading it back.
+    """
+    for command in commands:
+        if command[0] == "band-structure":
+            return command[0]
+        if command[0] == "tb" and any(
+            argument == "--win-file" or argument.startswith("--win-file=")
+            for argument in command[1:]
+        ):
+            return command[0]
+    return None
+
+
 class WannierjlParser(Parser):
     """Parser for the `WannierjlCalculation`."""
 
@@ -150,6 +195,7 @@ class WannierjlParser(Parser):
         super().__init__(node)
         self.filenames = []
         self.temporary_folder = None
+        self.band_subcommand = None
 
     def parse(self, **kwargs):
         """Parse the retrieved files."""
@@ -159,7 +205,9 @@ class WannierjlParser(Parser):
             return self.exit_codes.ERROR_NO_RETRIEVED_FOLDER
         self.temporary_folder = kwargs.get("retrieved_temporary_folder", None)
 
-        subcommands = [command[0] for command in self.node.inputs.commands.get_list()]
+        commands = self.node.inputs.commands.get_list()
+        subcommands = [command[0] for command in commands]
+        self.band_subcommand = get_band_subcommand(commands)
         if "tb2h5__code" in self.node.base.links.get_incoming().all_link_labels():
             subcommands.append("tb2h5")
         parameters = {"commands": subcommands, "warnings": []}
@@ -212,7 +260,9 @@ class WannierjlParser(Parser):
             return self.parse_spreads(subcommand, parameters)
         if subcommand == "nnkp":
             return self.parse_nnkp()
-        if subcommand == "band-structure":
+        if subcommand == "projector-shells":
+            return self.parse_projector_shells()
+        if subcommand == self.band_subcommand:
             return self.parse_bands(parameters)
         return None
 
@@ -228,6 +278,18 @@ class WannierjlParser(Parser):
 
         if subcommand == "localize":
             parsed = parse_localize(lines)
+            if parsed.get("interrupted", False):
+                parameters.update(parsed)
+                if "checkpoint_file" in parsed:
+                    checkpoint = (
+                        f"its gauge of iteration {parsed['checkpoint_iteration']} is saved in "
+                        f"`{parsed['checkpoint_file']}`"
+                    )
+                else:
+                    checkpoint = "it saved no gauge"
+                return self.exit_codes.ERROR_LOCALIZATION_INTERRUPTED.format(
+                    checkpoint=checkpoint
+                )
         else:
             tables = parse_spreads(lines)
             parsed = tables[-1] if tables else {}
@@ -251,6 +313,33 @@ class WannierjlParser(Parser):
             )
         self.out("nnkp_file", orm.SinglefileData(file=str(path)))
 
+    def parse_projector_shells(  # pylint: disable=inconsistent-return-statements
+        self,
+    ) -> ty.Optional[ExitCode]:
+        """Parse the scores of the shells of the atomic projectors into the output `projector_shells`."""
+        try:
+            import tomllib
+        except ModuleNotFoundError:  # Python < 3.11
+            import tomli as tomllib
+
+        filename = f"{OUT_PREFIX}_shells.toml"
+        if filename not in self.filenames:
+            return self.exit_codes.ERROR_OUTPUT_FILE_MISSING.format(
+                command="projector-shells", filename=filename
+            )
+        try:
+            table = tomllib.loads(self.read(filename))
+            for key in ("n_projectors", "energy_max", "shells"):
+                table[key]  # pylint: disable=pointless-statement
+            for shell in table["shells"]:
+                for key in ("projectors", "score", "band", "kpoint", "energy"):
+                    shell[key]  # pylint: disable=pointless-statement
+        except (tomllib.TOMLDecodeError, KeyError, TypeError) as exception:
+            return self.exit_codes.ERROR_OUTPUT_PARSING.format(
+                command="projector-shells", message=repr(exception)
+            )
+        self.out("projector_shells", orm.Dict(table))
+
     def parse_bands(  # pylint: disable=inconsistent-return-statements
         self, parameters: dict
     ) -> ty.Optional[ExitCode]:
@@ -264,7 +353,7 @@ class WannierjlParser(Parser):
         for filename in (band_dat, band_kpt):
             if filename not in self.filenames:
                 return self.exit_codes.ERROR_OUTPUT_FILE_MISSING.format(
-                    command="band-structure", filename=filename
+                    command=self.band_subcommand, filename=filename
                 )
 
         labelinfo_lines = []
@@ -280,7 +369,7 @@ class WannierjlParser(Parser):
             )
         except (ValueError, IndexError) as exception:
             return self.exit_codes.ERROR_OUTPUT_PARSING.format(
-                command="band-structure", message=str(exception)
+                command=self.band_subcommand, message=str(exception)
             )
 
         parameters["warnings"].extend(warnings)

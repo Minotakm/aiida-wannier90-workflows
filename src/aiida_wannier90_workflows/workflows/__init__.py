@@ -10,6 +10,7 @@ from .optimize import Wannier90OptimizeWorkChain
 from .projwfcbands import ProjwfcBandsWorkChain
 from .wannier90 import Wannier90WorkChain
 from .wannierjl_ibz import WannierjlIbzWorkChain
+from .wannierjl_ibz_projectors import WannierjlIbzProjectorsWorkChain
 
 __all__ = (
     "Wannier90BaseWorkChain",
@@ -22,4 +23,5 @@ __all__ = (
     "Wannier90OptimizeWorkChain",
     "ProjwfcBandsWorkChain",
     "WannierjlIbzWorkChain",
+    "WannierjlIbzProjectorsWorkChain",
 )
